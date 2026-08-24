@@ -9,19 +9,42 @@ import telebot
 
 logging.getLogger('TeleBot').setLevel(logging.CRITICAL)
 
-# ==================== CONFIGURATION ====================
-TELEGRAM_BOT_TOKEN = "8926845858:AAFT6k_N-MOjRGssSsXJfjOibqh4Z5pZ5u0"
-SHEET_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbwH4yJiNXraWVxG_7w40xzZvUDGDbBBKlqG5E6GQxy49vvOzQOfoRbxSuXkp5q3FnoQ7Q/exec"
-
-MY_CHAT_ID = None
+# ================= CONFIGURATION =================
+TELEGRAM_BOT_TOKEN = "8926845858:AAFT6k_N-MOjRGsssXJfjOibqh4Z5pZ5u0"
+SHEET_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbuH4yJiNXraWVxG_7w40xzZvUDGDbBBK1qG5E6GQxy49vvOzQ0foRbxSuXkp5q3FnoQ7Q/exec"
 WATCHLIST = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'PAXG/USDT', 'BNB/USDT']
 
 exchange_binance = ccxt.binance({'enableRateLimit': True, 'options': {'defaultType': 'spot'}, 'timeout': 15000})
 exchange_bybit = ccxt.bybit({'enableRateLimit': True, 'options': {'defaultType': 'spot'}, 'timeout': 15000})
 
-bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN, threaded=False)
+bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 
-# ==================== GOOGLE SHEET LOGGER ====================
+# ================= TECHNICAL INDICATORS =================
+def calculate_rsi(closes, period=14):
+    if len(closes) < period + 1:
+        return 50.0
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        diff = closes[i] - closes[i - 1]
+        gains.append(max(diff, 0))
+        losses.append(max(-diff, 0))
+    avg_gain = sum(gains[-period:]) / period
+    avg_loss = sum(losses[-period:]) / period
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100 - (100 / (1 + rs)), 2)
+
+def calculate_ema(closes, period):
+    if len(closes) < period:
+        return closes[-1]
+    multiplier = 2 / (period + 1)
+    ema = sum(closes[:period]) / period
+    for price in closes[period:]:
+        ema = (price - ema) * multiplier + ema
+    return round(ema, 4)
+
+# ================= GOOGLE SHEET LOGGER =================
 def log_to_google_sheet(symbol, price, verdict, entry, tp, sl, reason):
     payload = {
         "time": datetime.now().strftime('%Y-%m-%d %I:%M %p PKT'),
@@ -34,236 +57,143 @@ def log_to_google_sheet(symbol, price, verdict, entry, tp, sl, reason):
         "reason": str(reason)
     }
     try:
-        res = requests.post(
-            SHEET_WEBHOOK_URL,
-            json=payload,
-            headers={"Content-Type": "application/json"},
-            allow_redirects=True,
-            timeout=10
-        )
-        print(f"📊 Sheet Response [{res.status_code}]: {res.text[:100]}")
-    except Exception as e:
-        print(f"❌ Sheet Logging Error: {e}")
+        requests.post(SHEET_WEBHOOK_URL, json=payload, timeout=8)
+    except Exception:
+        pass
 
-# ==================== TECHNICAL ENGINE ====================
-def calculate_rsi(prices, period=14):
-    if len(prices) < period + 1:
-        return 50.0
-    gains, losses = [], []
-    for i in range(1, len(prices)):
-        change = prices[i] - prices[i - 1]
-        gains.append(max(0.0, change))
-        losses.append(max(0.0, -change))
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return round(100.0 - (100.0 / (1.0 + rs)), 2)
-
-def calculate_atr(bars, period=14):
-    tr_list = []
-    for i in range(1, len(bars)):
-        high, low, prev_close = bars[i][2], bars[i][3], bars[i-1][4]
-        tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
-        tr_list.append(tr)
-    if len(tr_list) < period:
-        return round(bars[-1][2] - bars[-1][3], 4)
-    return round(sum(tr_list[-period:]) / period, 4)
-
-def detect_candlestick_patterns(bars):
-    c_prev1 = bars[-2]
-    c_curr = bars[-1]
-    o, h, l, c = c_curr[1], c_curr[2], c_curr[3], c_curr[4]
-    body = abs(c - o)
-    candle_range = h - l if (h - l) > 0 else 0.0001
-    upper_wick = h - max(o, c)
-    lower_wick = min(o, c) - l
-
-    patterns = []
-    if lower_wick >= 2 * body and upper_wick <= (0.2 * candle_range):
-        patterns.append("Bullish Pin Bar (Rejection)")
-    elif upper_wick >= 2 * body and lower_wick <= (0.2 * candle_range):
-        patterns.append("Bearish Pin Bar (Rejection)")
-
-    if c_prev1[4] < c_prev1[1] and c > o and c > c_prev1[1] and o < c_prev1[4]:
-        patterns.append("Bullish Engulfing")
-    elif c_prev1[4] > c_prev1[1] and c < o and c < c_prev1[1] and o > c_prev1[4]:
-        patterns.append("Bearish Engulfing")
-
-    return ", ".join(patterns) if patterns else "Consolidation / Range"
-
-def fetch_complete_market_data(symbol):
-    bars_1h, bars_15m, ticker = None, None, None
+# ================= QUANT ANALYSIS ENGINE =================
+def fetch_data(symbol):
     for ex in [exchange_binance, exchange_bybit]:
         try:
-            bars_1h = ex.fetch_ohlcv(symbol, timeframe='1h', limit=10)
-            bars_15m = ex.fetch_ohlcv(symbol, timeframe='15m', limit=35)
             ticker = ex.fetch_ticker(symbol)
-            if bars_1h and bars_15m and ticker:
-                break
+            ohlcv_15m = ex.fetch_ohlcv(symbol, timeframe='15m', limit=30)
+            
+            closes = [c[4] for c in ohlcv_15m]
+            price = ticker['last']
+            change = ticker.get('percentage', 0.0) or 0.0
+            
+            support = round(min([c[3] for c in ohlcv_15m[-15:]]), 2)
+            resistance = round(max([c[2] for c in ohlcv_15m[-15:]]), 2)
+            
+            rsi = calculate_rsi(closes, 14)
+            ema9 = calculate_ema(closes, 9)
+            ema21 = calculate_ema(closes, 21)
+            
+            # Trend Direction
+            if price > ema21 and ema9 > ema21:
+                trend = "Bullish (Uptrend)"
+            elif price < ema21 and ema9 < ema21:
+                trend = "Bearish (Downtrend)"
+            else:
+                trend = "Neutral / Sideways"
+                
+            # Candle Anatomy
+            last_c = ohlcv_15m[-1]
+            o, h, l, c = last_c[1], last_c[2], last_c[3], last_c[4]
+            body = abs(c - o)
+            lower_wick = min(c, o) - l
+            upper_wick = h - max(c, o)
+            
+            # Institutional Verdict Logic
+            if (price > ema21 and rsi < 55) or (rsi <= 35) or (lower_wick > body and price <= support * 1.01):
+                verdict = "🟢 BUY / LONG"
+                entry = round(price, 4)
+                sl = round(min(support, price * 0.985), 4)
+                risk = price - sl
+                tp = round(price + (risk * 2.2), 4)
+                reason = f"Bullish alignment: Price above EMA21, healthy RSI ({rsi}), and buyer defense near support."
+            elif (price < ema21 and rsi > 45) or (rsi >= 65) or (upper_wick > body and price >= resistance * 0.99):
+                verdict = "🔴 SELL / SHORT"
+                entry = round(price, 4)
+                sl = round(max(resistance, price * 1.015), 4)
+                risk = sl - price
+                tp = round(price - (risk * 2.2), 4)
+                reason = f"Bearish alignment: Price below EMA21, overextended RSI ({rsi}), and rejection near supply zone."
+            else:
+                verdict = "🟡 MAT LO TRADE - RANGE BOUND"
+                entry = price
+                tp = price
+                sl = price
+                reason = f"Market in consolidation zone (RSI: {rsi}). Awaiting directional breakout."
+                
+            return {
+                "symbol": symbol,
+                "price": price,
+                "change": change,
+                "support": support,
+                "resistance": resistance,
+                "trend": trend,
+                "rsi": rsi,
+                "verdict": verdict,
+                "entry": entry,
+                "tp": tp,
+                "sl": sl,
+                "reason": reason
+            }
         except Exception:
             continue
+    return None
 
-    if not bars_1h or not bars_15m or not ticker:
-        raise Exception(f"Feed connection failed for {symbol}")
+# ================= TELEGRAM HANDLER =================
+@bot.message_handler(func=lambda msg: True)
+def handle_msg(msg):
+    raw = msg.text.strip().upper()
+    chat_id = msg.chat.id
+    
+    symbol = f"{raw}/USDT" if not raw.endswith('/USDT') else raw
+    if "GOLD" in raw:
+        symbol = "PAXG/USDT"
+        
+    bot.send_message(chat_id, f"⚡ Calculating Quant Metrics for {symbol}...")
+    
+    data = fetch_data(symbol)
+    if not data:
+        bot.send_message(chat_id, f"❌ Error: Unable to fetch market feed for {symbol}.")
+        return
 
-    current_price = bars_15m[-1][4]
-    open_6h = bars_1h[-7][1] if len(bars_1h) >= 7 else bars_1h[0][1]
-    high_6h = max([b[2] for b in bars_1h[-7:]])
-    low_6h = min([b[3] for b in bars_1h[-7:]])
-    trend_6h = "Bullish" if current_price > open_6h else "Bearish"
-
-    close_15m = [b[4] for b in bars_15m]
-    rsi_15m = calculate_rsi(close_15m, 14)
-    atr_val = calculate_atr(bars_15m, 14)
-    patterns = detect_candlestick_patterns(bars_15m)
-
-    recent_highs = [b[2] for b in bars_15m[-20:]]
-    recent_lows = [b[3] for b in bars_15m[-20:]]
-
-    return {
-        'price': current_price,
-        'open_6h': open_6h,
-        'high_6h': high_6h,
-        'low_6h': low_6h,
-        'trend_6h': trend_6h,
-        'rsi_15m': rsi_15m,
-        'atr': atr_val,
-        'patterns': patterns,
-        'support': min(recent_lows),
-        'resistance': max(recent_highs),
-        'change_24h': round(ticker.get('percentage', 0) or 0, 2)
-    }
-
-# ==================== PURE RULE-BASED QUANT ENGINE ====================
-def execute_quant_strategy(symbol, data, pkt_time):
-    price = data['price']
-    rsi = data['rsi_15m']
-    trend = data['trend_6h']
-    pattern = data['patterns']
-    atr = data['atr']
-    sup = data['support']
-    res = data['resistance']
-
-    # RULE 1: HIGH CONFLUENCE BUY (Trend Bullish, RSI oversold/neutral bounce, Bullish candle near support)
-    if (trend == "Bullish" and "Bullish" in pattern and rsi <= 55) or (rsi < 30 and "Bullish" in pattern):
-        verdict = "BUY"
-        sl_val = round(price - (1.5 * atr), 2)
-        tp_val = round(price + (3.0 * atr), 2)  # Strict 1:2 Risk to Reward
-        entry = f"${price}"
-        tp = f"${tp_val}"
-        sl = f"${sl_val}"
-        reason = f"Bullish Trend + {pattern} support bounce (RSI: {rsi})"
-        future = f"${res} resistance zone target"
-
-    # RULE 2: HIGH CONFLUENCE SELL (Trend Bearish, RSI overbought/neutral rejection, Bearish candle near resistance)
-    elif (trend == "Bearish" and "Bearish" in pattern and rsi >= 45) or (rsi > 70 and "Bearish" in pattern):
-        verdict = "SELL"
-        sl_val = round(price + (1.5 * atr), 2)
-        tp_val = round(price - (3.0 * atr), 2)  # Strict 1:2 Risk to Reward
-        entry = f"${price}"
-        tp = f"${tp_val}"
-        sl = f"${sl_val}"
-        reason = f"Bearish Trend + {pattern} resistance rejection (RSI: {rsi})"
-        future = f"${sup} support zone target"
-
-    # RULE 3: CONFLICTING / CHOPPY MARKET -> WAIT
-    else:
-        verdict = "MAT LO TRADE - WAIT KARO"
-        entry = "Wait karein"
-        tp = "None"
-        sl = "None"
-        if rsi > 70:
-            reason = "RSI Overbought hai magar reversal candle confirm nahi hui"
-        elif rsi < 30:
-            reason = "RSI Oversold hai magar bullish rejection confirm nahi hui"
-        else:
-            reason = "Market chop range mein hai, high confluence edge nahi mila"
-        future = f"Range high: ${res} aur Range low: ${sup} ke breakout ka wait karein"
-
-    # Structured Telegram Message
-    report = (
-        f"📊 6 Ghantay Ka Data:\n"
-        f"6h Trend {trend} hai (6h High: ${data['high_6h']} | Low: ${data['low_6h']})\n\n"
-        f"⚡ Last 15 Mins Ki Movement:\n"
-        f"Pattern: {pattern} (15m RSI: {rsi} | ATR: ${atr})\n\n"
-        f"🔮 Agay Kya Hoga:\n"
-        f"{future}\n\n"
-        f"🎯 Trade Decision (1% Strict Risk):\n"
-        f"👉 VERDICT: {verdict}\n"
-        f"• Entry Zone: {entry}\n"
-        f"• Target (TP): {tp}\n"
-        f"• Stop Loss (SL): {sl}\n"
-        f"• Reason: {reason}"
-    )
-
-    # Save to Google Sheet
-    log_to_google_sheet(symbol, price, verdict, entry, tp, sl, reason)
-
-    return report, verdict
-
-def resolve_symbol(text):
-    clean = text.strip().upper().replace('/', '')
-    if clean in ['GOLD', 'XAU', 'XAUUSDT', 'PAXG']:
-        return 'PAXG/USDT'
-    if not clean.endswith('USDT'):
-        return f"{clean}/USDT"
-    return f"{clean[:-4]}/USDT"
-
-# ==================== BACKGROUND SCANNER (24/7 AUTO LOG) ====================
-def run_market_scanner():
-    global MY_CHAT_ID
     pkt_time = datetime.now().strftime('%I:%M %p PKT')
-    for symbol in WATCHLIST:
-        try:
-            data = fetch_complete_market_data(symbol)
-            report, verdict = execute_quant_strategy(symbol, data, pkt_time)
-            
-            # Send alert only on high-probability BUY / SELL setups
-            if verdict in ["BUY", "SELL"] and MY_CHAT_ID:
-                bot.send_message(MY_CHAT_ID, f"🚨 **QUANT TRADE ALERT (Logged to Sheet)** 🚨\n{symbol} | ${data['price']}\n\n{report}")
-            time.sleep(0.5)
-        except Exception as e:
-            print(f"Scanner error on {symbol}: {e}")
-            continue
+    
+    res = (
+        f"🏛️ **PRO QUANT AUDIT: {data['symbol']}**\n"
+        f"⏰ Time: {pkt_time}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💵 **Live Price:** ${data['price']} ({data['change']:.2f}% 24h)\n"
+        f"📊 **RSI (14):** {data['rsi']} | **Trend:** {data['trend']}\n"
+        f"🛡️ **Support:** ${data['support']} | 🚧 **Resistance:** ${data['resistance']}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 **Trade Signal (1:2.2 R:R Ratio):**\n"
+        f"👉 **VERDICT:** {data['verdict']}\n"
+        f"🔹 **Entry:** ${data['entry']}\n"
+        f"🎯 **Target (TP):** ${data['tp']}\n"
+        f"🛑 **Stop Loss (SL):** ${data['sl']}\n\n"
+        f"💡 **Analysis:** {data['reason']}"
+    )
+    
+    bot.send_message(chat_id, res, parse_mode='Markdown')
+    log_to_google_sheet(data['symbol'], data['price'], data['verdict'], data['entry'], data['tp'], data['sl'], data['reason'])
+
+# ================= BACKGROUND SCANNER =================
+def run_background_scan():
+    for sym in WATCHLIST:
+        data = fetch_data(sym)
+        if data and "MAT LO TRADE" not in data['verdict']:
+            log_to_google_sheet(data['symbol'], data['price'], data['verdict'], data['entry'], data['tp'], data['sl'], data['reason'])
+        time.sleep(2)
 
 def scheduler_thread():
-    schedule.every(5).minutes.do(run_market_scanner)
+    schedule.every(5).minutes.do(run_background_scan)
     while True:
         schedule.run_pending()
         time.sleep(1)
 
-# ==================== BOT HANDLERS ====================
-@bot.message_handler(commands=['start', 'help'])
-def send_welcome(message):
-    global MY_CHAT_ID
-    MY_CHAT_ID = message.chat.id
-    bot.reply_to(message, f"🤖 **Quant Trading Agent & Google Sheet Active!**\nNo AI Quota Limits (100% Free & Fast)\nChat ID: {MY_CHAT_ID}")
-
-@bot.message_handler(func=lambda message: True)
-def handle_query(message):
-    global MY_CHAT_ID
-    MY_CHAT_ID = message.chat.id
-    symbol = resolve_symbol(message.text)
-    bot.reply_to(message, f"⚡ Calculating Quant Metrics for {symbol}...")
-    try:
-        data = fetch_complete_market_data(symbol)
-        pkt_time = datetime.now().strftime('%I:%M %p PKT')
-        report, verdict = execute_quant_strategy(symbol, data, pkt_time)
-        bot.send_message(message.chat.id, f"🏛️ **Institutional Audit: {symbol}** (${data['price']})\n\n{report}")
-    except Exception as e:
-        bot.send_message(message.chat.id, f"Error: {e}")
-
+# ================= BOT START =================
 if __name__ == "__main__":
-    print("🚀 Quant Trading Engine Running (Zero AI, 100% Free)...")
+    print("🚀 Quant Engine Running...", flush=True)
     t = threading.Thread(target=scheduler_thread, daemon=True)
     t.start()
+    
     while True:
         try:
-            bot.polling(none_stop=True, interval=1, timeout=30)
+            bot.polling(none_stop=True, interval=1, timeout=20)
         except Exception:
             time.sleep(3)
