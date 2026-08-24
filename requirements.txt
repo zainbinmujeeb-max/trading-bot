@@ -1,0 +1,4 @@
+ccxt
+pyTelegramBotAPI
+requests
+schedule
